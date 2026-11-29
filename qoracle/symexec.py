@@ -86,7 +86,7 @@ def run(fn, g, args, bound=0, max_nodes=2_000_000):
     regs = [[FALSE] * 64 for _ in range(arch.NREGS)]
     for k, w in enumerate(args):
         regs[arch.ARGS[k]] = list(w)
-    init = arch.State(regs, (FALSE,) * arch.NFLAGS)
+    init = arch.initial(regs, (FALSE,) * arch.NFLAGS, g) if hasattr(arch, "initial") else arch.State(regs, (FALSE,) * arch.NFLAGS)
     pending = {(fn.base, 0): [(TRUE, init)]}   # (block, copy) -> incoming (predicate, state)
     out = [FALSE] * 64
     done, unfinished, copies = FALSE, FALSE, 0
@@ -147,4 +147,12 @@ def merge(g, inc):
                   g.XOR_all(g.AND(p, l) for (p, _), l in zip(inc, lits)) for lits in zip(*words)])
     nz = tuple(f[0] if all(v == f[0] for v in f) else g.XOR_all(g.AND(p, v) for (p, _), v in zip(inc, f))
                for f in zip(*(s.nzcv for s in states)))
-    return active, type(states[0])(x, nz)
+    out = type(states[0])(x, nz)
+    if hasattr(out, "mem"):                       # the stack (x86-64): bytes merged like registers; unwritten is 0
+        zero = [FALSE] * 8
+        for a in set().union(*(s.mem for s in states)):
+            bs = [s.mem.get(a, zero) for s in states]
+            out.mem[a] = bs[0] if all(b == bs[0] for b in bs) else [
+                lits[0] if all(l == lits[0] for l in lits) else g.XOR_all(g.AND(p, l) for (p, _), l in zip(inc, lits))
+                for lits in zip(*bs)]
+    return active, out

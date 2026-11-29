@@ -12,7 +12,7 @@
      small, phase mode with a multi-bit result.
   5. Phase oracles: Grover search with the is_root oracle finds the four square roots of 9 mod 16.
 Run: python3 -m tests.test_oracles [random functions]"""
-import os, random, sys, tempfile, textwrap
+import os, random, subprocess, sys, tempfile, textwrap
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from qoracle import build, OracleError
@@ -108,7 +108,7 @@ def compile_cases(d, arch="aarch64"):
                 o = build(src, name, args, opt=opt, arch=arch)
             except OracleError as e:
                 msg = str(e)
-                if opt == "0" and "stack" in msg:
+                if opt == "0" and "stack" in msg and arch == "aarch64":
                     stats["skipped"].append(f"{name} -O0 (stack)")
                     continue
                 if arch == "x86_64" and "jump table" in msg:
@@ -175,12 +175,14 @@ def errors(d, arch="aarch64"):
         int calls(int x) { return g(x) + 1; }
         int twice(int x) { return 2 * x; }
         int loop(int x) { int s = 0; while (x) { s = s * 3 + (x & 1); x >>= 1; } return s; }
+        int local(int x) { volatile int a[8] = {5, 3, 8, 1, 9, 2, 7, 4}; return a[x & 7]; }
         """))
     for fn, args, kw, msg in (("lookup", ["x:2"], {}, None), ("lookup", ["x:12"], {}, "table index out of range"),
                               ("store", ["x:4"], {}, "memory write"), ("calls", ["x:4"], {}, "refers to 'g'"),
                               ("twice", ["x:4"], {"mode": "phase"}, "1-bit result"),
                               ("loop", ["x:6"], {"loop_bound": 2}, "loop bound is too small"),
-                              ("nothere", ["x:4"], {}, "no function 'nothere'")):
+                              ("nothere", ["x:4"], {}, "no function 'nothere'"),
+                              ("local", ["x:3"], {}, "stack")):
         try:
             build(src, fn, args, arch=arch, **kw)
             if msg is None:
@@ -189,7 +191,45 @@ def errors(d, arch="aarch64"):
             assert msg in str(e), (fn, str(e))
         else:
             raise AssertionError(f"{fn}: no error")
-    return 7
+    return 8
+
+
+STACK = r"""
+static inline __attribute__((always_inline)) int peg(int c, int k) { return (c >> (2 * k)) & 3; }
+int mastermind(int secret) {    /* many live values: x86-64 -O1 keeps some in callee-saved registers (push, pop) */
+    int black = 0, common = 0;
+    for (int k = 0; k < 4; k++) black += peg(0x50, k) == peg(secret, k);
+    for (int c = 0; c < 4; c++) {
+        int a = 0, b = 0;
+        for (int k = 0; k < 4; k++) { a += peg(0x50, k) == c; b += peg(secret, k) == c; }
+        common += a < b ? a : b;
+    }
+    return black * 8 + (common - black) == 9;
+}
+int spill(int x) {              /* more values live at once than x86-64 has registers */
+    int a = x * 3 + 1, b = x ^ 0x55, c = x * x, d = x >> 1, e = a * b, f = c ^ d, h = e + f, i = h * a, j = i ^ b;
+    int k = j + c * d, l = k ^ e, m = l * f + h, n = m ^ i ^ a, o = n + j * k, p = o ^ l ^ b;
+    return a + b * c + d * e + f * h + i * j + k * l + m * n + o * p;
+}
+"""
+
+
+def stack(d):
+    """x86-64 code that keeps values on the stack (callee-saved registers, spills): verified oracles."""
+    src = os.path.join(d, "stack.c")
+    open(src, "w").write(STACK)
+    used = 0
+    for name, args in (("mastermind", ["secret:8"]), ("spill", ["x:8"])):
+        for opt in ("1", "2"):
+            asm = subprocess.run(["clang", "--target=x86_64-linux-gnu", f"-O{opt}", "-S", "-o", "-", src],
+                                 capture_output=True, text=True, check=True).stdout
+            body = asm.split(f"{name}:", 1)[1].split(".Lfunc_end", 1)[0]
+            used += "push" in body or "rsp" in body
+            o = build(src, name, args, opt=opt, arch="x86_64")
+            v = o.report["verification"]
+            assert v["work_qubits_clean"] and v["inputs_unchanged"] and v["inputs_tested"] == 256
+    assert used >= 2, "the stack cases no longer use the stack"
+    return used
 
 
 def grover():
@@ -207,7 +247,8 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         s = compile_cases(d)
         print(f"2) {s['oracles']} oracles from {len(CASES)} functions at -O0/-O1/-O2/-O3/-Os: every one equal to the "
-              f"AArch64 CPU on all {s['inputs']} inputs; work qubits clean; ({len(s['skipped'])} -O0 cases use the stack: skipped)")
+              f"AArch64 CPU on all {s['inputs']} inputs; work qubits clean; ({len(s['skipped'])} -O0 cases use the stack: skipped "
+              "on AArch64, which has no stack model yet)")
         ok, tables = random_functions(d, n_rand)
         print(f"3) {ok} random functions: equal to the CPU on all inputs ({tables} of them with lookup tables the compiler made)")
         print(f"4) {errors(d)} error cases reported correctly")
@@ -217,6 +258,7 @@ def main():
         ok, tables = random_functions(d, n_rand, arch="x86_64")
         print(f"3x) x86-64: {ok} random functions equal to the CPU on all inputs ({tables} with lookup tables)")
         print(f"4x) x86-64: {errors(d, 'x86_64')} error cases reported correctly")
+        print(f"5x) x86-64: {stack(d)} functions that keep values on the stack (push, pop, spills): verified oracles")
     rep, p = grover()
     print(f"5) Grover with the is_root phase oracle ({rep['qubits']} qubits, {rep['toffoli']} Toffoli): "
           f"P(x in {{3, 5, 11, 13}}) = {p:.6f} after 1 iteration")

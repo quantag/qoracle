@@ -115,16 +115,21 @@ function should be.
   by value), and the tables the compiler makes from a `switch`; bytes, halfwords, words and 64-bit
   entries, signed or unsigned. `examples/aes_sbox.c`: the 256-byte AES S-box is a 534-qubit,
   1,014-Toffoli circuit; `examples/aes_grover.py` inverts it with Grover search.
+- **The stack (x86-64)**: callee-saved registers (PUSH, POP), spills and small local variables at RSP or RBP
+  plus a constant, so `-O0` code and register-hungry functions work; the stack's bytes are part of the
+  symbolic state and merge where branches meet. A local array read with an index that depends on the input
+  is not supported yet.
 - **Output**: compute oracles |x⟩|0⟩ → |x⟩|f(x)⟩ and phase oracles |x⟩ → (−1)^f(x)|x⟩; OpenQASM 3, Qiskit;
   a resource report.
 
-Not yet: writing memory (arrays the function changes, pointers, the stack at `-O0`), calls between
+Not yet: writing memory (arrays the function changes, pointers; the stack on AArch64), calls between
 functions, floating point, RISC-V code; on x86-64, jump tables (`jmp [table + rax*8]`). Global variables are read with their initial
 values.
 
 ## Roadmap
 
-1. Writable arrays (quantum RAM in the circuit: stores with a superposed index), then the stack.
+1. Writable arrays (quantum RAM in the circuit: stores with a superposed index), the stack on AArch64 (STP, LDP,
+   SP-relative loads and stores, as on x86-64), and local arrays with a superposed index.
 2. Smaller circuits: cheaper table lookups (unary iteration, measurement-based uncomputation of the
    decoder: about one Toffoli per entry, few work qubits), qubit reuse (pebbling), measurement-based uncomputation (no
    Toffoli gates to undo ANDs), better adders and multipliers.

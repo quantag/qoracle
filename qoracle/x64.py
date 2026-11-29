@@ -9,9 +9,11 @@ calling convention: arguments in RDI, RSI, RDX, RCX, R8, R9, the result in RAX.
 Integer instructions only, each written down as the architecture defines it on symbolic bits: MOV and its
 extensions, LEA, ADD/SUB/ADC/SBB/CMP/NEG/INC/DEC, AND/OR/XOR/TEST/NOT, IMUL and MUL, DIV and IDIV, the shifts
 and rotates, SETcc, CMOVcc, Jcc/JMP/RET, CDQE/CDQ/CQO, BSWAP, POPCNT, LZCNT, TZCNT, XCHG. Loads read the data the
-function refers to (RIP-relative tables); a symbolic address is a quantum ROM (a64.Exec.load). Stores, the stack
-(PUSH, POP, RSP or RBP addressing), calls, SIMD and floating point are rejected with a clear
-message. Flags an instruction leaves undefined are computed as on current Intel and AMD processors where that is
+function refers to (RIP-relative tables); a symbolic address is a quantum ROM (a64.Exec.load). The stack is
+modelled: RSP starts at a constant, so its addresses are constants, and the bytes stored there are part of the
+state (State.mem), merged where paths meet like the registers: PUSH, POP, LEAVE, and loads and stores at RSP or RBP
+plus a constant (spilled registers, callee-saved registers, small local variables). A stack address that depends
+on the input, stores anywhere else, calls, SIMD and floating point are rejected with a clear message. Flags an instruction leaves undefined are computed as on current Intel and AMD processors where that is
 well defined, else as 0; the verification against the real machine code on a CPU emulator catches any use of them.
 """
 import capstone
@@ -42,21 +44,34 @@ CC = {"o": "o", "no": "no", "b": "b", "c": "b", "nae": "b", "ae": "ae", "nb": "a
       "nge": "l", "ge": "ge", "nl": "ge", "le": "le", "ng": "le", "g": "g", "nle": "g", "p": "p", "pe": "p",
       "np": "np", "po": "np"}
 REJECT = {"call": "a function call", "syscall": "a system call", "int": "an interrupt", "int3": "a breakpoint",
-          "hlt": "a halt", "push": "the stack (push)", "pop": "the stack (pop)", "leave": "the stack (leave)",
-          "enter": "the stack (enter)", "pushfq": "the stack", "popfq": "the stack", "ud2": "an undefined instruction",
+          "hlt": "a halt", "enter": "the stack (enter)", "pushfq": "the flags on the stack",
+          "popfq": "the flags on the stack", "ud2": "an undefined instruction",
           "rep stosb": "a memory write", "rep movsb": "a memory write"}
 NOPS = {"nop", "endbr64", "endbr32", "pause", "lfence", "mfence", "sfence"}
+STACK_TOP = 0x7ffe00000000                         # RSP on entry (any constant: only offsets from it matter)
+STACK_SIZE = 1 << 20
+STACK_REGS = ("rsp", "esp", "rbp", "ebp")
+WRITES = {"mov", "movabs", "add", "adc", "sub", "sbb", "neg", "inc", "dec", "and", "or", "xor", "not", "shl", "sal",
+          "shr", "sar", "rol", "ror"} | {f"set{c}" for c in CC}       # with a stack destination
 
 
 class State:
-    """16 registers of 64 literals, and the flags (SF, ZF, CF, OF, PF). Words are never changed in place."""
-    __slots__ = ("x", "nzcv")
+    """16 registers of 64 literals, the flags (SF, ZF, CF, OF, PF), and the stack: mem, address -> a byte (8
+    literals). Words and bytes are never changed in place."""
+    __slots__ = ("x", "nzcv", "mem")
 
-    def __init__(self, x, nzcv):
-        self.x, self.nzcv = x, nzcv
+    def __init__(self, x, nzcv, mem=None):
+        self.x, self.nzcv, self.mem = x, nzcv, dict(mem or {})
 
     def copy(self):
-        return State(list(self.x), self.nzcv)
+        return State(list(self.x), self.nzcv, self.mem)
+
+
+def initial(regs, flags, g):
+    """The state on entry: RSP at STACK_TOP."""
+    regs = list(regs)
+    regs[4] = g.const(STACK_TOP, 64)
+    return State(regs, flags)
 
 
 def _cc(m, prefix):
@@ -105,17 +120,18 @@ def check(ins):
             n = _regname(ins, o.reg)
             if n not in SUB:
                 raise Unsupported(f"the register {n} (SIMD, floating point or a system register) {ins.where()}")
-            if SUB[n][0] in (4, 5) and m not in NOPS:
-                raise Unsupported(f"the stack pointer or frame pointer {n} {ins.where()} (the function uses memory; "
-                                  "try -O1 or higher, -fomit-frame-pointer)")
         elif o.type == MEM:
             base, index = _regname(ins, o.mem.base), _regname(ins, o.mem.index)
             if o.mem.segment:
                 raise Unsupported(f"a segment override (thread-local data) {ins.where()}")
-            if base in ("rsp", "esp", "rbp", "ebp") or index in ("rsp", "rbp"):
-                raise Unsupported(f"the stack {ins.where()} (the function keeps values in memory; try -O1 or higher)")
-            if k == 0 and m not in ("cmp", "test", "nop", "lea") and len(ins.ops) >= 1 and not m.startswith("nop"):
-                raise Unsupported(f"a memory write {ins.where()} (functions may read tables, not write memory)")
+            source = m in ("cmp", "test", "nop", "lea", "push", "bt") or m.startswith("nop") or (
+                m in ("mul", "imul", "div", "idiv") and len(ins.ops) == 1)          # RDX:RAX op [mem]: a source
+            if k == 0 and not source:
+                if base not in STACK_REGS:
+                    raise Unsupported(f"a memory write {ins.where()} (functions may read tables and use the stack, "
+                                      "not write other memory)")
+                if m not in WRITES:
+                    raise Unsupported(f"an instruction with a stack destination not supported yet {ins.where()}")
         elif o.type != I:
             raise Unsupported(f"an operand of type {o.type} {ins.where()}")
 
@@ -141,6 +157,9 @@ class Exec(_A64Exec):
         return st.x[k][lo:lo + w]
 
     def write(self, st, name, word):
+        if isinstance(name, tuple):                # a stack destination: ("mem", address, bytes)
+            self.store(st, name[1], (list(word) + [FALSE] * 64)[:8 * name[2]])
+            return
         k, lo, w = SUB[name]
         word = list(word[:w]) + [FALSE] * max(0, w - len(word))
         if w == 64:
@@ -169,6 +188,48 @@ class Exec(_A64Exec):
             a = g.add(a, g.const(m.disp & ((1 << 64) - 1), 64))[0]
         return a
 
+    # ------------------------------------------------------------------ the stack
+    def stack_addr(self, addr, nbytes, ins, writing):
+        """The constant address of a stack access, or None for other memory (a table)."""
+        v = self.g.value(addr)
+        if v is not None and STACK_TOP - STACK_SIZE <= v and v + nbytes <= STACK_TOP + 8:
+            return v
+        if writing:
+            raise Unsupported(f"a memory write {ins.where()} (a store to an address that depends on the input, or "
+                              "outside the stack)")
+        return None
+
+    def store(self, st, a, word):
+        for i in range(len(word) // 8):
+            st.mem[a + i] = word[8 * i:8 * i + 8]
+
+    def fetch(self, st, a, nbytes):
+        """Stack bytes; one never written (the return address, say) reads as 0, and verification checks it."""
+        out = []
+        for i in range(nbytes):
+            out += st.mem.get(a + i, [FALSE] * 8)
+        return out
+
+    def read(self, ins, st, o):
+        addr = self.address(ins, st, o)
+        a = self.stack_addr(addr, o.size, ins, False)
+        if a is not None:
+            return self.fetch(st, a, o.size)
+        if _regname(ins, o.mem.base) in STACK_REGS or _regname(ins, o.mem.index) in STACK_REGS:
+            raise Unsupported(f"a stack address that depends on the input {ins.where()} (a local array?)")
+        return self.load(addr, o.size)
+
+    def push(self, st, word, ins):
+        rsp = self.g.add(st.x[4], self.g.const((-8) & ((1 << 64) - 1), 64))[0]
+        st.x[4] = rsp
+        self.store(st, self.stack_addr(rsp, 8, ins, True), (list(word) + [FALSE] * 64)[:64])
+
+    def pop(self, st, ins):
+        rsp = st.x[4]
+        word = self.fetch(st, self.stack_addr(rsp, 8, ins, True), 8)
+        st.x[4] = self.g.add(rsp, self.g.const(8, 64))[0]
+        return word
+
     def val(self, ins, st, k, w=None):
         """Operand k as a word of w bits (its own size by default); immediates sign-extended."""
         g, o = self.g, ins.ops[k]
@@ -178,14 +239,17 @@ class Exec(_A64Exec):
         if o.type == R:
             word = self.reg(st, _regname(ins, o.reg))
         else:
-            word = self.load(self.address(ins, st, o), o.size)
+            word = self.read(ins, st, o)
         return (word + [FALSE] * w)[:w]
 
     def size(self, ins, k=0):
         return 8 * ins.ops[k].size
 
-    def dst(self, ins):
-        return _regname(ins, ins.ops[0].reg)
+    def dst(self, ins, st=None):
+        o = ins.ops[0]
+        if o.type == MEM:                          # a stack slot (check() allows no other memory destination)
+            return ("mem", self.stack_addr(self.address(ins, st, o), o.size, ins, True), o.size)
+        return _regname(ins, o.reg)
 
     def cond(self, st, cc):
         g = self.g
@@ -218,15 +282,23 @@ class Exec(_A64Exec):
         if m in REJECT:
             raise Unsupported(f"{REJECT[m]} {ins.where()}")
         w = self.size(ins) if ops else 64
+        if m == "push":
+            self.push(st, self.val(ins, st, 0, 64), ins); return
+        if m == "pop":
+            word = self.pop(st, ins)
+            self.write(st, self.dst(ins, st), word[:w]); return
+        if m == "leave":                                 # mov rsp, rbp; pop rbp
+            st.x[4] = st.x[5]
+            st.x[5] = self.pop(st, ins); return
 
         if m in ("mov", "movabs"):
-            self.write(st, self.dst(ins), self.val(ins, st, 1, w)); return
+            self.write(st, self.dst(ins, st), self.val(ins, st, 1, w)); return
         if m in ("movzx", "movsx", "movsxd"):
             v = self.val(ins, st, 1)
             ext = v[-1] if m != "movzx" else FALSE
-            self.write(st, self.dst(ins), v + [ext] * (w - len(v))); return
+            self.write(st, self.dst(ins, st), v + [ext] * (w - len(v))); return
         if m == "lea":
-            self.write(st, self.dst(ins), self.address(ins, st, ops[1])[:w]); return
+            self.write(st, self.dst(ins, st), self.address(ins, st, ops[1])[:w]); return
         if m in ("cdqe", "cwde", "cbw"):
             half = {"cdqe": 32, "cwde": 16, "cbw": 8}[m]
             v = st.x[0][:half]
@@ -237,11 +309,11 @@ class Exec(_A64Exec):
             self.write(st, {"cdq": "edx", "cqo": "rdx", "cwd": "dx"}[m], [s] * half); return
         if m == "xchg":
             a, b = self.val(ins, st, 0), self.val(ins, st, 1)
-            self.write(st, self.dst(ins), b)
+            self.write(st, self.dst(ins, st), b)
             self.write(st, _regname(ins, ops[1].reg), a); return
         if m == "bswap":
             a = self.val(ins, st, 0)
-            self.write(st, self.dst(ins), [b for byte in reversed([a[i:i + 8] for i in range(0, w, 8)]) for b in byte])
+            self.write(st, self.dst(ins, st), [b for byte in reversed([a[i:i + 8] for i in range(0, w, 8)]) for b in byte])
             return
 
         if m in ("add", "adc", "sub", "sbb", "cmp", "neg", "inc", "dec"):
@@ -262,7 +334,7 @@ class Exec(_A64Exec):
             if m in ("inc", "dec"):
                 cf = st.nzcv[2]                            # INC and DEC keep CF
             if m != "cmp":
-                self.write(st, self.dst(ins), res)
+                self.write(st, self.dst(ins, st), res)
             st.nzcv = self.flags_res(res, cf, of); return
 
         if m in ("and", "or", "xor", "test", "andn"):
@@ -273,10 +345,10 @@ class Exec(_A64Exec):
             op = {"and": g.AND, "andn": g.AND, "test": g.AND, "or": g.OR, "xor": g.XOR}[m]
             res = [op(x, y) for x, y in zip(a, b)]
             if m != "test":
-                self.write(st, self.dst(ins), res)
+                self.write(st, self.dst(ins, st), res)
             st.nzcv = self.flags_res(res); return
         if m == "not":
-            self.write(st, self.dst(ins), [x ^ 1 for x in self.val(ins, st, 0)]); return
+            self.write(st, self.dst(ins, st), [x ^ 1 for x in self.val(ins, st, 0)]); return
 
         if m in ("imul", "mul") and len(ops) == 1:      # RDX:RAX = RAX * src (and the 8-bit form: AX = AL * src)
             b = self.val(ins, st, 0)
@@ -302,7 +374,7 @@ class Exec(_A64Exec):
             p = g.mul(ext(a), ext(b), 2 * w)
             lo = p[:w]
             over = g.OR_all([g.XOR(x, lo[-1]) for x in p[w:]])
-            self.write(st, self.dst(ins), lo)
+            self.write(st, self.dst(ins, st), lo)
             st.nzcv = (lo[-1], g.eq_zero(lo), over, over, self.parity(lo)); return
         if m in ("div", "idiv"):                        # RDX:RAX / src: quotient in RAX, remainder in RDX
             b = self.val(ins, st, 0)
@@ -350,7 +422,7 @@ class Exec(_A64Exec):
                 else:
                     cf = r[0] if kind == "rol" else r[-1]
                 of = {"lsl": g.XOR(r[-1], cf), "lsr": a[-1], "asr": FALSE}.get(kind, FALSE) if n == 1 else FALSE
-                self.write(st, self.dst(ins), r)
+                self.write(st, self.dst(ins, st), r)
                 if kind in ("rol", "ror"):
                     st.nzcv = self.keep(st, cf=cf, of=of)
                 else:
@@ -362,7 +434,7 @@ class Exec(_A64Exec):
             else:
                 r = g.shift_var(a, amt + [FALSE] * (w - len(amt)), kind) if kind == "ror" else self._shift_var(a, amt, kind)
             zero = g.eq_zero(amt)
-            self.write(st, self.dst(ins), r)
+            self.write(st, self.dst(ins, st), r)
             if kind not in ("rol", "ror"):                # a count of 0 keeps the flags; CF and OF approximated
                 new = self.flags_res(r)
                 st.nzcv = tuple(g.MUX(zero, old, nw) for old, nw in zip(st.nzcv, new))
@@ -375,22 +447,22 @@ class Exec(_A64Exec):
                 r = self._shift(a, ops[2].imm & mask, "ror")
             else:
                 r = self._shift_var(a, self.val(ins, st, 2)[:mask.bit_length()], kind)
-            self.write(st, self.dst(ins), r); return
+            self.write(st, self.dst(ins, st), r); return
 
         if m.startswith("set") and _cc(m, "set"):
             c = self.cond(st, _cc(m, "set"))
-            self.write(st, self.dst(ins), [c] + [FALSE] * 7); return
+            self.write(st, self.dst(ins, st), [c] + [FALSE] * 7); return
         if m.startswith("cmov") and _cc(m, "cmov"):
             c = self.cond(st, _cc(m, "cmov"))
             a, b = self.val(ins, st, 1, w), self.val(ins, st, 0)
-            self.write(st, self.dst(ins), [g.MUX(c, x, y) for x, y in zip(a, b)]); return
+            self.write(st, self.dst(ins, st), [g.MUX(c, x, y) for x, y in zip(a, b)]); return
 
         if m == "popcnt":
             a = self.val(ins, st, 1)
             cnt = g.const(0, w)
             for b in a:
                 cnt = g.add(cnt, [b] + [FALSE] * (w - 1))[0]
-            self.write(st, self.dst(ins), cnt)
+            self.write(st, self.dst(ins, st), cnt)
             st.nzcv = (FALSE, g.eq_zero(a), FALSE, FALSE, FALSE); return
         if m in ("lzcnt", "tzcnt"):
             a = self.val(ins, st, 1)
@@ -399,7 +471,7 @@ class Exec(_A64Exec):
             for b in seq:
                 allz = g.AND(allz, b ^ 1)
                 cnt = g.add(cnt, [allz] + [FALSE] * (w - 1))[0]
-            self.write(st, self.dst(ins), cnt)
+            self.write(st, self.dst(ins, st), cnt)
             st.nzcv = self.keep(st, zf=g.eq_zero(cnt), cf=g.eq_zero(a)); return
         if m in ("bsr", "bsf"):                          # a zero source leaves the destination as it was
             a = self.val(ins, st, 1)
@@ -411,7 +483,7 @@ class Exec(_A64Exec):
                 idx = [g.MUX(hit, x, y) for x, y in zip(g.const(i, w), idx)]
                 found = g.OR(found, a[i])
             old = self.val(ins, st, 0)
-            self.write(st, self.dst(ins), [g.MUX(found, x, y) for x, y in zip(idx, old)])
+            self.write(st, self.dst(ins, st), [g.MUX(found, x, y) for x, y in zip(idx, old)])
             st.nzcv = self.keep(st, zf=found ^ 1); return
         if m == "bt":
             a = self.val(ins, st, 0)

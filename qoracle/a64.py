@@ -6,7 +6,12 @@ The state is the 31 general registers (64 bits each, as lists of XAG literals) a
 Each instruction's effect is written down exactly as the architecture defines it, on symbolic bits;
 the XAG folds constants and shares equal subexpressions as it goes. Integer instructions only:
 Loads read the data the function refers to (constant tables, globals as initialised); with a
-symbolic address a load is a quantum ROM (see Exec.load). Stores, the stack, calls, floating point and
+symbolic address a load is a quantum ROM (see Exec.load). The stack is modelled: SP starts at a constant
+(STACK_TOP), so its addresses are constants, and the bytes stored there are part of the state (State.mem),
+merged where paths meet like the registers: STR, STP, LDR, LDP at SP, X29 or any register holding a stack
+address, with pre- and post-index write-back (callee-saved registers, spills, -O0 frames). A load at a stack
+address that depends on the input (a local array) is a quantum ROM over the stack's bytes. Stores to an
+address that depends on the input or outside the stack, other stores, calls, floating point and
 system instructions are rejected with a clear message.
 """
 import capstone
@@ -23,11 +28,16 @@ CC = {A.ARM64_CC_EQ: "eq", A.ARM64_CC_NE: "ne", A.ARM64_CC_HS: "hs", A.ARM64_CC_
       A.ARM64_CC_GE: "ge", A.ARM64_CC_LT: "lt", A.ARM64_CC_GT: "gt", A.ARM64_CC_LE: "le", A.ARM64_CC_AL: "al",
       A.ARM64_CC_NV: "al"}
 BRANCHES = {"b", "cbz", "cbnz", "tbz", "tbnz", "ret"}
+STORES = {"str", "strb", "strh", "stur", "sturb", "sturh", "stp"}
+PAIRS = {"ldp", "ldpsw", "stp"}
+ALIAS = {"fp": "x29", "lr": "x30"}
+STACK_TOP = 0x7ffe00000000                         # SP (RSP) on entry: any constant, only offsets from it matter
+STACK_SIZE = 1 << 20
 REJECT = {"bl": "a function call", "blr": "a call through a register", "br": "a jump through a register",
           "svc": "a system call", "brk": "a breakpoint", "hlt": "a halt"}
 
 
-ARGS, RET_REG, NREGS, NFLAGS = list(range(8)), 0, 31, 4     # x0..x7 in, x0 out; NZCV
+ARGS, RET_REG, NREGS, NFLAGS = list(range(8)), 0, 31, 4     # x0..x7 in, x0 out; NZCV; SP is x[31]
 
 
 class Unsupported(Exception):
@@ -35,14 +45,20 @@ class Unsupported(Exception):
 
 
 class State:
-    """31 registers of 64 literals, and the flags. Words are never changed in place, so states can share them."""
-    __slots__ = ("x", "nzcv")
+    """31 registers and SP (x[31]) of 64 literals, the flags, and the stack: mem, address -> a byte (8 literals).
+    Words and bytes are never changed in place, so states can share them."""
+    __slots__ = ("x", "nzcv", "mem")
 
-    def __init__(self, x, nzcv):
-        self.x, self.nzcv = x, nzcv
+    def __init__(self, x, nzcv, mem=None):
+        self.x, self.nzcv, self.mem = x, nzcv, dict(mem or {})
 
     def copy(self):
-        return State(list(self.x), self.nzcv)
+        return State(list(self.x), self.nzcv, self.mem)
+
+
+def initial(regs, flags, g):
+    """The state on entry: SP at STACK_TOP."""
+    return State(list(regs) + [g.const(STACK_TOP, 64)], flags)
 
 
 class Insn:
@@ -51,6 +67,7 @@ class Insn:
         self.mnemonic, self.op_str = ci.mnemonic, ci.op_str
         self.ops = list(ci.operands)
         self.writeback = getattr(ci, "writeback", False)
+        self.post_index = getattr(ci, "post_index", False)
         self.cc = CC.get(ci.cc)
         self.reg_name = ci.reg_name
         m = self.mnemonic
@@ -72,19 +89,22 @@ def check(ins):
     m = ins.mnemonic
     if m in REJECT:
         raise Unsupported(f"{REJECT[m]} {ins.where()}")
-    if m.startswith(("st", "prfm")) or (m.startswith("ld") and m not in LOADS):
-        raise Unsupported(f"a memory write or an unsupported load {ins.where()} (functions may read tables, not write memory)")
-    if m in LOADS:
+    if m.startswith(("st", "prfm")) and m not in STORES or (m.startswith("ld") and m not in LOADS | PAIRS):
+        raise Unsupported(f"an unsupported memory instruction {ins.where()} (functions may read tables and use the "
+                          "stack, not write other memory)")
+    if m in LOADS | STORES | PAIRS:
         mem = [o for o in ins.ops if o.type == MEM]
-        literal = len(ins.ops) == 2 and ins.ops[1].type == I         # ldr x0, label (a literal pool)
-        if len(ins.ops) != 2 or (len(mem) != 1 and not literal) or ins.writeback:
-            raise Unsupported(f"a load with write-back or an unusual form {ins.where()}")
-        if mem and mem[0].mem.base and ins.reg_name(mem[0].mem.base) in ("sp", "wsp"):
-            raise Unsupported(f"the stack {ins.where()} (the function keeps values in memory; try -O1 or higher)")
+        literal = m in LOADS and len(ins.ops) == 2 and ins.ops[1].type == I    # ldr x0, label (a literal pool)
+        regs = 2 if m in PAIRS else 1
+        post = getattr(ins, "post_index", False)
+        if not literal and (len(mem) != 1 or len(ins.ops) != regs + 1 + (1 if post else 0)):
+            raise Unsupported(f"a memory access of an unusual form {ins.where()}")
+        for o in ins.ops[:regs]:
+            n = ins.reg_name(o.reg) if o.type == R else ""
+            if n[:1] in "bhsdv" and n[1:].isdigit() or (n[:1] == "q" and literal):
+                raise Unsupported(f"a floating-point or SIMD register {ins.where()}")
     for o in ins.ops:
-        if o.type == R and ins.reg_name(o.reg) in ("sp", "wsp"):
-            raise Unsupported(f"the stack pointer {ins.where()} (the function uses memory; try -O1 or higher)")
-        if o.type not in (R, I) and not ins.is_branch and m not in LOADS:
+        if o.type not in (R, I) and not ins.is_branch and m not in LOADS | STORES | PAIRS:
             raise Unsupported(f"an operand of type {o.type} {ins.where()}")
 
 
@@ -155,6 +175,68 @@ class Exec:
         self.oob = g.OR(self.oob, g.AND(self.active, inside ^ 1))
         return bits
 
+    # ------------------------------------------------------------------ the stack
+    def stack_addr(self, addr, nbytes, ins, writing):
+        """The constant address of a stack access, or None for other memory (a table)."""
+        v = self.g.value(addr)
+        if v is not None and STACK_TOP - STACK_SIZE <= v and v + nbytes <= STACK_TOP + 8:
+            return v
+        if writing:
+            raise Unsupported(f"a memory write {ins.where()} (a store to an address that depends on the input, or "
+                              "outside the stack)")
+        return None
+
+    def store(self, st, a, word):
+        for i in range(len(word) // 8):
+            st.mem[a + i] = word[8 * i:8 * i + 8]
+
+    def fetch(self, st, a, nbytes):
+        """Stack bytes; one never written (the return address, say) reads as 0, and verification checks it."""
+        out = []
+        for i in range(nbytes):
+            out += st.mem.get(a + i, [FALSE] * 8)
+        return out
+
+    def stack_load(self, st, addr, nbytes):
+        """A load from the stack: at a constant address, its bytes; at an address that depends on the input
+        whose constant top half is the stack's (a local array), a quantum ROM over the stack bytes written so
+        far, as load() over the program's data, with data bits that are literals; None: not the stack (no byte
+        written there agrees with the address's constant bits). An address that could also be in the data (its
+        top bits not constant) is taken as the stack's; if it was not, the read is out of range (self.oob) and
+        the oracle is refused, not wrong."""
+        g = self.g
+        v = g.value(addr)
+        if v is not None:
+            return self.fetch(st, v, nbytes) if STACK_TOP - STACK_SIZE <= v and v + nbytes <= STACK_TOP + 8 else None
+        const_mask = const_val = 0
+        var = []
+        for i, b in enumerate(addr):
+            if b in (FALSE, TRUE):
+                const_mask |= 1 << i
+                const_val |= b << i
+            else:
+                var.append(i)
+        var.sort(reverse=True)
+        cands = [a for a in sorted(k for k in st.mem if isinstance(k, int)) if (a & const_mask) == const_val and all(a + i in st.mem for i in range(nbytes))]
+        if not cands:
+            return None                             # no stack byte agrees with its constant bits: the data
+        bits = [FALSE] * (8 * nbytes)
+        lines = []
+        for a in cands:
+            eq = TRUE
+            for i in var:
+                eq = g.AND(eq, addr[i] if (a >> i) & 1 else addr[i] ^ 1)
+            lines.append(eq)
+            for k, d in enumerate(self.fetch(st, a, nbytes)):
+                if d == TRUE:
+                    bits[k] = g.XOR(bits[k], eq)
+                elif d != FALSE:
+                    bits[k] = g.XOR(bits[k], g.AND(eq, d))
+        self.rom_bits += 8 * nbytes * len(cands)
+        inside = g.XOR_all(lines)
+        self.oob = g.OR(self.oob, g.AND(self.active, inside ^ 1))
+        return bits
+
     def address(self, ins, st, o):
         """The address of a memory operand [base, index (extended, shifted), #disp], as a 64-bit word."""
         g, m = self.g, o.mem
@@ -174,23 +256,28 @@ class Exec:
 
     # ------------------------------------------------------------------ operands
     def reg(self, st, name):
-        name = name.lower()
+        name = ALIAS.get(name.lower(), name.lower())
         if name in ("xzr", "wzr"):
             return [FALSE] * (64 if name[0] == "x" else 32)
         if name in ("sp", "wsp"):
-            raise Unsupported("the stack pointer (the function uses memory)")
+            return st.x[31][:64 if name == "sp" else 32]
+        if name[0] not in "xw" or not name[1:].isdigit():
+            raise Unsupported(f"a floating-point or SIMD register ({name})")
         w = 64 if name[0] == "x" else 32
         return st.x[int(name[1:])][:w]
 
     def width(self, ins, k=0):
-        return 64 if ins.reg_name(ins.ops[k].reg)[0] in "xs" else 32
+        return 64 if ALIAS.get(ins.reg_name(ins.ops[k].reg), ins.reg_name(ins.ops[k].reg))[0] in "xs" else 32
 
     def write(self, st, name, word):
-        name = name.lower()
+        name = ALIAS.get(name.lower(), name.lower())
         if name in ("xzr", "wzr"):
             return
         if name in ("sp", "wsp"):
-            raise Unsupported("the stack pointer (the function uses memory)")
+            st.x[31] = (list(word[:64]) + [FALSE] * 64)[:64]
+            return
+        if name[0] not in "xw" or not name[1:].isdigit():
+            raise Unsupported(f"a floating-point or SIMD register ({name})")
         n = int(name[1:])
         st.x[n] = (list(word[:64]) + [FALSE] * 64)[:64] if name[0] == "x" else list(word[:32]) + [FALSE] * 32
 
@@ -241,21 +328,56 @@ class Exec:
         rn = lambda k: ins.reg_name(ops[k].reg)
         if m in REJECT:
             raise Unsupported(f"{REJECT[m]} {ins.where()}")
-        if m.startswith(("st", "prfm")) or (m.startswith("ld") and m not in LOADS):
-            raise Unsupported(f"a memory write or an unsupported load {ins.where()}")
+        if (m.startswith(("st", "prfm")) and m not in STORES) or (m.startswith("ld") and m not in LOADS | PAIRS):
+            raise Unsupported(f"an unsupported memory instruction {ins.where()}")
         if m in ("nop", "hint", "bti", "paciasp", "autiasp"):
             return
         w = self.width(ins) if ops and ops[0].type == R else 64
 
         if m in ("adrp", "adr"):
             self.write(st, rn(0), g.const(ops[1].imm & ((1 << 64) - 1), 64)); return
-        if m in LOADS:
+        if m in LOADS and ops[1].type == I:             # a literal pool
             size = {"b": 1, "h": 2}.get(m[-1], 4 if m.endswith("sw") else w // 8)
             signed = m.startswith(("ldrs", "ldurs"))
-            a = (g.const(ops[1].imm & ((1 << 64) - 1), 64) if ops[1].type == I
-                 else self.address(ins, st, ops[1]))
-            v = self.load(a, size)
+            v = self.load(g.const(ops[1].imm & ((1 << 64) - 1), 64), size)
             self.write(st, rn(0), (v + [v[-1] if signed else FALSE] * w)[:w]); return
+        if m in LOADS | STORES | PAIRS:
+            regs = 2 if m in PAIRS else 1
+            o = ops[regs]
+            addr = self.address(ins, st, o)
+            eff = addr
+            if ins.writeback and ins.post_index:        # [base], #imm: the base itself, then base + imm
+                base = ALIAS.get(ins.reg_name(o.mem.base), ins.reg_name(o.mem.base))
+                eff = self.reg(st, base.replace("w", "x", 1) if base != "wsp" else "sp")
+                addr = g.add(eff, g.const(ops[regs + 1].imm & ((1 << 64) - 1), 64))[0]
+            vec = ins.reg_name(ops[0].reg).startswith("q")   # ldr/str q: 16 bytes moved (an array copied)
+            if m == "ldpsw":
+                size, signed, w = 4, True, 64
+            elif vec:
+                size, signed, w = 16, False, 128
+            else:
+                size = {"b": 1, "h": 2}.get(m[-1], 4 if m.endswith("sw") else w // 8)
+                signed = m.startswith(("ldrs", "ldurs"))
+            for i in range(regs):
+                at = g.add(eff, g.const(i * size, 64))[0] if i else eff
+                if m in STORES:
+                    if vec:
+                        v = st.mem.get(("q", rn(i)), [FALSE] * 128)
+                    else:
+                        v = self.val(ins, st, i, 8 * size) if ops[i].type == R else g.const(0, 8 * size)
+                    self.store(st, self.stack_addr(at, size, ins, True), v)
+                else:
+                    v = self.stack_load(st, at, size)
+                    if v is None:
+                        v = self.load(at, size)
+                    if vec:
+                        st.mem[("q", rn(i))] = v                # q registers live with the stack's bytes
+                    else:
+                        self.write(st, rn(i), (v + [v[-1] if signed else FALSE] * w)[:w])
+            if ins.writeback:
+                base = ALIAS.get(ins.reg_name(o.mem.base), ins.reg_name(o.mem.base))
+                self.write(st, base, addr)
+            return
 
         if m == "mov":
             self.write(st, rn(0), self.val(ins, st, 1, w)); return

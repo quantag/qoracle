@@ -12,14 +12,16 @@ and rotates, SETcc, CMOVcc, Jcc/JMP/RET, CDQE/CDQ/CQO, BSWAP, POPCNT, LZCNT, TZC
 function refers to (RIP-relative tables); a symbolic address is a quantum ROM (a64.Exec.load). The stack is
 modelled: RSP starts at a constant, so its addresses are constants, and the bytes stored there are part of the
 state (State.mem), merged where paths meet like the registers: PUSH, POP, LEAVE, and loads and stores at RSP or RBP
-plus a constant (spilled registers, callee-saved registers, small local variables). A stack address that depends
-on the input, stores anywhere else, calls, SIMD and floating point are rejected with a clear message. Flags an instruction leaves undefined are computed as on current Intel and AMD processors where that is
+plus a constant (spilled registers, callee-saved registers, small local variables); a load at a stack address
+that depends on the input (a local array) is a quantum ROM over the stack's bytes (a64.Exec.stack_load). Stores
+at an address that depends on the input, stores anywhere else, calls, SIMD and floating point are rejected with a
+clear message. Flags an instruction leaves undefined are computed as on current Intel and AMD processors where that is
 well defined, else as 0; the verification against the real machine code on a CPU emulator catches any use of them.
 """
 import capstone
 from capstone import x86 as X
 from .xag import FALSE, TRUE
-from .a64 import Unsupported, Exec as _A64Exec
+from .a64 import Unsupported, Exec as _A64Exec, STACK_TOP
 
 R, I, MEM = X.X86_OP_REG, X.X86_OP_IMM, X.X86_OP_MEM
 NAMES = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"] + [f"r{i}" for i in range(8, 16)]
@@ -48,8 +50,6 @@ REJECT = {"call": "a function call", "syscall": "a system call", "int": "an inte
           "popfq": "the flags on the stack", "ud2": "an undefined instruction",
           "rep stosb": "a memory write", "rep movsb": "a memory write"}
 NOPS = {"nop", "endbr64", "endbr32", "pause", "lfence", "mfence", "sfence"}
-STACK_TOP = 0x7ffe00000000                         # RSP on entry (any constant: only offsets from it matter)
-STACK_SIZE = 1 << 20
 STACK_REGS = ("rsp", "esp", "rbp", "ebp")
 WRITES = {"mov", "movabs", "add", "adc", "sub", "sbb", "neg", "inc", "dec", "and", "or", "xor", "not", "shl", "sal",
           "shr", "sar", "rol", "ror"} | {f"set{c}" for c in CC}       # with a stack destination
@@ -189,35 +189,11 @@ class Exec(_A64Exec):
         return a
 
     # ------------------------------------------------------------------ the stack
-    def stack_addr(self, addr, nbytes, ins, writing):
-        """The constant address of a stack access, or None for other memory (a table)."""
-        v = self.g.value(addr)
-        if v is not None and STACK_TOP - STACK_SIZE <= v and v + nbytes <= STACK_TOP + 8:
-            return v
-        if writing:
-            raise Unsupported(f"a memory write {ins.where()} (a store to an address that depends on the input, or "
-                              "outside the stack)")
-        return None
-
-    def store(self, st, a, word):
-        for i in range(len(word) // 8):
-            st.mem[a + i] = word[8 * i:8 * i + 8]
-
-    def fetch(self, st, a, nbytes):
-        """Stack bytes; one never written (the return address, say) reads as 0, and verification checks it."""
-        out = []
-        for i in range(nbytes):
-            out += st.mem.get(a + i, [FALSE] * 8)
-        return out
-
     def read(self, ins, st, o):
+        """A memory operand: the stack (a constant address, or a local array: Exec.stack_load), or the data."""
         addr = self.address(ins, st, o)
-        a = self.stack_addr(addr, o.size, ins, False)
-        if a is not None:
-            return self.fetch(st, a, o.size)
-        if _regname(ins, o.mem.base) in STACK_REGS or _regname(ins, o.mem.index) in STACK_REGS:
-            raise Unsupported(f"a stack address that depends on the input {ins.where()} (a local array?)")
-        return self.load(addr, o.size)
+        v = self.stack_load(st, addr, o.size)
+        return v if v is not None else self.load(addr, o.size)
 
     def push(self, st, word, ins):
         rsp = self.g.add(st.x[4], self.g.const((-8) & ((1 << 64) - 1), 64))[0]

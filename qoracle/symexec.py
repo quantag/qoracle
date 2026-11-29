@@ -149,8 +149,8 @@ def merge(g, inc):
                for f in zip(*(s.nzcv for s in states)))
     out = type(states[0])(x, nz)
     if hasattr(out, "mem"):                       # the stack (x86-64): bytes merged like registers; unwritten is 0
-        zero = [FALSE] * 8
         for a in set().union(*(s.mem for s in states)):
+            zero = [FALSE] * len(next(s.mem[a] for s in states if a in s.mem))   # a byte, or a q register
             bs = [s.mem.get(a, zero) for s in states]
             out.mem[a] = bs[0] if all(b == bs[0] for b in bs) else [
                 lits[0] if all(l == lits[0] for l in lits) else g.XOR_all(g.AND(p, l) for (p, _), l in zip(inc, lits))

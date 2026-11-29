@@ -9,7 +9,7 @@ CODE, RET = 0x100000, 0x200000
 REGS = [getattr(U, f"UC_ARM64_REG_X{i}") for i in range(8)]
 X86_ARGS = [XC.UC_X86_REG_RDI, XC.UC_X86_REG_RSI, XC.UC_X86_REG_RDX, XC.UC_X86_REG_RCX, XC.UC_X86_REG_R8,
             XC.UC_X86_REG_R9]
-STACK = 0x300000                                  # x86-64: the return address is on the stack
+STACK = 0x300000                                  # the stack (x86-64: the return address is on it)
 
 
 class CPU:
@@ -26,8 +26,8 @@ class CPU:
             self.mu.mem_map(addr, (max(len(data), 1) + 0xFFF) & ~0xFFF)
             self.mu.mem_write(addr, data)
         self.mu.mem_map(RET, 0x1000)
+        self.mu.mem_map(STACK, 0x10000)
         if self.x86:
-            self.mu.mem_map(STACK, 0x10000)
             self.mu.mem_write(RET, b"\xf4")             # hlt, never reached: emulation stops at RET
         self.entry = image.entry
 
@@ -68,6 +68,7 @@ class CPU:
         for r, v in zip(REGS, list(args) + [0] * 8):
             mu.reg_write(r, v & (2 ** 64 - 1))
         mu.reg_write(U.UC_ARM64_REG_X30, RET)
+        mu.reg_write(U.UC_ARM64_REG_SP, STACK + 0x8000)
         try:
             mu.emu_start(self.entry, RET, count=max_insns)
         except UcError as e:

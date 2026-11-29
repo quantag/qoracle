@@ -108,8 +108,8 @@ def compile_cases(d, arch="aarch64"):
                 o = build(src, name, args, opt=opt, arch=arch)
             except OracleError as e:
                 msg = str(e)
-                if opt == "0" and "stack" in msg and arch == "aarch64":
-                    stats["skipped"].append(f"{name} -O0 (stack)")
+                if opt == "0" and arch == "aarch64" and ("fmov" in msg or "SIMD" in msg):
+                    stats["skipped"].append(f"{name} -O0 (SIMD)")     # clang counts bits with vector code
                     continue
                 if arch == "x86_64" and "jump table" in msg:
                     stats["skipped"].append(f"{name} -O{opt} (a jump table)")
@@ -175,14 +175,14 @@ def errors(d, arch="aarch64"):
         int calls(int x) { return g(x) + 1; }
         int twice(int x) { return 2 * x; }
         int loop(int x) { int s = 0; while (x) { s = s * 3 + (x & 1); x >>= 1; } return s; }
-        int local(int x) { volatile int a[8] = {5, 3, 8, 1, 9, 2, 7, 4}; return a[x & 7]; }
+        int wlocal(int x) { volatile int a[4]; a[0] = 1; a[1] = 2; a[x & 3] = 5; return a[1]; }
         """))
     for fn, args, kw, msg in (("lookup", ["x:2"], {}, None), ("lookup", ["x:12"], {}, "table index out of range"),
                               ("store", ["x:4"], {}, "memory write"), ("calls", ["x:4"], {}, "refers to 'g'"),
                               ("twice", ["x:4"], {"mode": "phase"}, "1-bit result"),
                               ("loop", ["x:6"], {"loop_bound": 2}, "loop bound is too small"),
                               ("nothere", ["x:4"], {}, "no function 'nothere'"),
-                              ("local", ["x:3"], {}, "stack")):
+                              ("wlocal", ["x:3"], {}, "depends on the input")):
         try:
             build(src, fn, args, arch=arch, **kw)
             if msg is None:
@@ -211,25 +211,35 @@ int spill(int x) {              /* more values live at once than x86-64 has regi
     int k = j + c * d, l = k ^ e, m = l * f + h, n = m ^ i ^ a, o = n + j * k, p = o ^ l ^ b;
     return a + b * c + d * e + f * h + i * j + k * l + m * n + o * p;
 }
+int local(int x) { volatile int a[8] = {5, 3, 8, 1, 9, 2, 7, 4}; return a[x & 7]; }     /* a local array */
+int sbox(int x) { const unsigned char s[16] = {12, 5, 6, 11, 9, 0, 10, 13, 3, 14, 15, 8, 4, 7, 1, 2};
+                  return s[x & 15] ^ s[(x >> 4) & 15] << 4; }
+int lut(int x) { int t[4]; for (int i = 0; i < 4; i++) t[i] = (x >> (2 * i)) & 3; return t[t[0]] * 4 + t[x & 3]; }
 """
 
 
-def stack(d):
-    """x86-64 code that keeps values on the stack (callee-saved registers, spills): verified oracles."""
+def stack(d, arch):
+    """Code that keeps values on the stack (callee-saved registers, spills, -O0 frames) and local arrays, read at
+    an index computed from x (a quantum ROM over the stack's bytes): verified oracles."""
     src = os.path.join(d, "stack.c")
     open(src, "w").write(STACK)
-    used = 0
-    for name, args in (("mastermind", ["secret:8"]), ("spill", ["x:8"])):
-        for opt in ("1", "2"):
-            asm = subprocess.run(["clang", "--target=x86_64-linux-gnu", f"-O{opt}", "-S", "-o", "-", src],
+    used, built = 0, 0
+    target = "x86_64-linux-gnu" if arch == "x86_64" else "aarch64-linux-gnu"
+    for name, args in (("mastermind", ["secret:8"]), ("spill", ["x:8"]), ("local", ["x:3"]), ("sbox", ["x:8"]),
+                       ("lut", ["x:8"])):
+        for opt in ("0", "1", "2"):
+            asm = subprocess.run(["clang", f"--target={target}", f"-O{opt}", "-S", "-o", "-", src],
                                  capture_output=True, text=True, check=True).stdout
             body = asm.split(f"{name}:", 1)[1].split(".Lfunc_end", 1)[0]
-            used += "push" in body or "rsp" in body
-            o = build(src, name, args, opt=opt, arch="x86_64")
+            if "memcpy" in body or ("\tldr\td" in body and arch == "aarch64"):
+                continue                                # a call, or a 64-bit SIMD register: other limits
+            used += any(t in body for t in ("push", "rsp", "sp]", "sp, #"))
+            o = build(src, name, args, opt=opt, arch=arch)
             v = o.report["verification"]
-            assert v["work_qubits_clean"] and v["inputs_unchanged"] and v["inputs_tested"] == 256
-    assert used >= 2, "the stack cases no longer use the stack"
-    return used
+            assert v["work_qubits_clean"] and v["inputs_unchanged"] and v["inputs_tested"] == 1 << int(args[0].split(":")[1])
+            built += 1
+    assert used >= 5, f"the stack cases no longer use the stack ({used})"
+    return built
 
 
 def grover():
@@ -247,18 +257,20 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         s = compile_cases(d)
         print(f"2) {s['oracles']} oracles from {len(CASES)} functions at -O0/-O1/-O2/-O3/-Os: every one equal to the "
-              f"AArch64 CPU on all {s['inputs']} inputs; work qubits clean; ({len(s['skipped'])} -O0 cases use the stack: skipped "
-              "on AArch64, which has no stack model yet)")
+              f"AArch64 CPU on all {s['inputs']} inputs; work qubits clean; (skipped: {', '.join(s['skipped']) or 'none'})")
         ok, tables = random_functions(d, n_rand)
         print(f"3) {ok} random functions: equal to the CPU on all inputs ({tables} of them with lookup tables the compiler made)")
         print(f"4) {errors(d)} error cases reported correctly")
+        print(f"4s) AArch64: {stack(d, 'aarch64')} builds that keep values on the stack (STP, LDP, spills, -O0, local "
+              "arrays read at x): verified oracles")
         s = compile_cases(d, "x86_64")
         print(f"2x) x86-64: {s['oracles']} oracles from {len(CASES)} functions at -O0..-Os: every one equal to the x86-64 "
               f"CPU on all {s['inputs']} inputs; skipped: {', '.join(s['skipped']) or 'none'}")
         ok, tables = random_functions(d, n_rand, arch="x86_64")
         print(f"3x) x86-64: {ok} random functions equal to the CPU on all inputs ({tables} with lookup tables)")
         print(f"4x) x86-64: {errors(d, 'x86_64')} error cases reported correctly")
-        print(f"5x) x86-64: {stack(d)} functions that keep values on the stack (push, pop, spills): verified oracles")
+        print(f"5x) x86-64: {stack(d, 'x86_64')} builds that keep values on the stack (push, pop, spills, -O0, local "
+              "arrays read at x): verified oracles")
     rep, p = grover()
     print(f"5) Grover with the is_root phase oracle ({rep['qubits']} qubits, {rep['toffoli']} Toffoli): "
           f"P(x in {{3, 5, 11, 13}}) = {p:.6f} after 1 iteration")

@@ -78,9 +78,18 @@ class Function:
         return bool(self.back)
 
 
-def run(fn, g, args, bound=0, max_nodes=2_000_000):
+class NoStaticBound(Exception):
+    """run(bound=None) gave up: some loop's exit depends on the input (or it runs longer than max_rounds)."""
+
+
+def run(fn, g, args, bound=0, max_nodes=2_000_000, max_rounds=1024):
     """Execute fn on all paths. args: list of 64-literal words for x0, x1, ... Returns (x0 word at return,
-    unfinished literal, number of block copies executed, the executor: ex.oob, ex.rom_bits)."""
+    unfinished literal, number of block copies executed, the executor: ex.oob, ex.rom_bits).
+
+    bound=None: no bound is given; unroll until every path has returned. That ends exactly when every loop's
+    exit is decided by constants (the XAG folds the branch to TRUE or FALSE on every path), and then the loops
+    have been unrolled as far as any input needs, by construction. ex.rounds is the bound found (the most jumps
+    back on a path). Otherwise NoStaticBound, after max_rounds jumps back or max_nodes nodes."""
     arch = fn.arch
     ex = arch.Exec(g, fn.memory)
     regs = [[FALSE] * 64 for _ in range(arch.NREGS)]
@@ -90,7 +99,14 @@ def run(fn, g, args, bound=0, max_nodes=2_000_000):
     pending = {(fn.base, 0): [(TRUE, init)]}   # (block, copy) -> incoming (predicate, state)
     out = [FALSE] * 64
     done, unfinished, copies = FALSE, FALSE, 0
+    static = bound is None
+    if static:
+        bound = max_rounds
+    ex.rounds = 0
     for k in range(bound + 1):
+        if static and not pending:
+            break                                  # every path has returned
+        ex.rounds = k
         for b in fn.topo:
             inc = pending.pop((b, k), None)
             if not inc:
@@ -119,6 +135,8 @@ def run(fn, g, args, bound=0, max_nodes=2_000_000):
                     continue
                 if (b, v, kind) in fn.back:
                     if k == bound:
+                        if static:
+                            raise NoStaticBound(f"a loop still runs after {max_rounds} repetitions")
                         unfinished = g.XOR(unfinished, p)       # wants another iteration: bound too small
                         continue
                     key = (v, k + 1)
@@ -126,6 +144,8 @@ def run(fn, g, args, bound=0, max_nodes=2_000_000):
                     key = (v, k)
                 pending.setdefault(key, []).append((p, st))
             if len(g.kind) > max_nodes:
+                if static:
+                    raise NoStaticBound(f"the logic network grew beyond {max_nodes} nodes")
                 raise a64.Unsupported(f"the logic network grew beyond {max_nodes} nodes (loop bound {bound})")
     return out, unfinished, copies, ex
 

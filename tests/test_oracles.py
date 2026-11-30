@@ -242,6 +242,60 @@ def stack(d, arch):
     return built
 
 
+def reuse(d, arch="aarch64"):
+    """Qubit reuse (Circuit's reuse): every function of the compile cases at -O1 and -O2 and every random
+    function, as compute and phase oracles: verified like the others (the reused circuit itself, too), the same
+    Toffoli count, never more qubits; returns (oracles, qubits without reuse, qubits with)."""
+    src = os.path.join(d, "funcs.c")
+    open(src, "w").write(FUNCTIONS)
+    n = before = after = 0
+    jobs = [(src, name, args, opt) for opt in ("1", "2") for name, args in CASES]
+    r = random.Random(5)
+    lines = []
+    for k in range(30):
+        vs = ["a", "b", "c"][:r.randrange(1, 4)]
+        body = f"int r = {rand_expr(r, vs, 3)};"
+        if r.random() < 0.4:
+            body += f" for (int i = 0; i < (a & 3); i++) r = r * 3 + ({rand_expr(r, vs + ['i', 'r'], 2)});"
+        lines.append(f"int g{k}({', '.join('int ' + v for v in vs)}) {{ {body} return r; }}")
+        jobs.append(("rand", f"g{k}", [f"{v}:{r.choice([3, 4])}" for v in vs], "1"))
+    rsrc = os.path.join(d, "reuse_rand.c")
+    open(rsrc, "w").write("\n".join(lines) + "\n")
+    for path, name, args, opt in jobs:
+        path = rsrc if path == "rand" else path
+        for mode in ("compute", "phase"):
+            kw = dict(opt=opt, arch=arch, mode=mode)
+            if mode == "phase":
+                kw["out_bits"] = 1                    # a phase oracle of the result's lowest bit
+            try:
+                plain = build(path, name, args, **kw)
+            except OracleError:
+                continue                              # outside the subset (as in compile_cases)
+            o = build(path, name, args, reuse=True, **kw)
+            v = o.report["verification"]
+            assert v["work_qubits_clean"] and v["inputs_unchanged"] and v["exhaustive"], (name, v)
+            assert o.report["toffoli"] == plain.report["toffoli"], name
+            assert o.report["qubits"] <= plain.report["qubits"], name
+            n += 1
+            before += plain.report["qubits"]
+            after += o.report["qubits"]
+    # the check of the reused circuit catches a broken one: drop one CNOT of the compute part (and its mirror)
+    from qoracle import check_reuse, verify as _v
+    o = build(src, "popcount", ["x:6"], reuse=True, arch=arch)
+    c = o.circuit
+    k = next(i for i, g in enumerate(c.compute) if g[0] == "cx")
+    c.compute = c.compute[:k] + c.compute[k + 1:]
+    c.gates = c.compute + c.gates[len(c.compute) + 1:len(c.gates) - len(c.compute) - 1] + c.compute[::-1]
+    vectors, _ = _v.test_inputs([("x", 6, False)], 4096)
+    got = [bin(v["x"]).count("1") for v in vectors]
+    try:
+        check_reuse(c, [("x", 6, False)], vectors, got, len(vectors))
+        raise AssertionError("a broken reused circuit passed")
+    except OracleError:
+        pass
+    return n, before, after
+
+
 def grover():
     o = build(os.path.join(ROOT, "examples", "is_root.c"), "is_root", ["x:4"], mode="phase")
     probs = sim.grover(o.circuit, "x", iterations=1)
@@ -271,6 +325,12 @@ def main():
         print(f"4x) x86-64: {errors(d, 'x86_64')} error cases reported correctly")
         print(f"5x) x86-64: {stack(d, 'x86_64')} builds that keep values on the stack (push, pop, spills, -O0, local "
               "arrays read at x): verified oracles")
+    with tempfile.TemporaryDirectory() as d:
+        for arch in ("aarch64", "x86_64"):
+            n, before, after = reuse(d, arch)
+            print(f"6{'x' if arch == 'x86_64' else ''}) qubit reuse ({arch}): {n} compute and phase oracles verified "
+                  f"(the reused circuit itself), the same Toffolis, {before} qubits -> {after} "
+                  f"({100 * (1 - after / before):.0f}% fewer)")
     rep, p = grover()
     print(f"5) Grover with the is_root phase oracle ({rep['qubits']} qubits, {rep['toffoli']} Toffoli): "
           f"P(x in {{3, 5, 11, 13}}) = {p:.6f} after 1 iteration")

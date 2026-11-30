@@ -24,10 +24,13 @@ def qasm_name(name):
 
 
 class Circuit:
-    def __init__(self, g, inputs, outputs, mode="compute", extra=()):
+    def __init__(self, g, inputs, outputs, mode="compute", extra=(), reuse=False):
         """inputs: {variable: [literal per bit]} (input literals of the XAG); outputs: [literal]
         (compute mode: one output qubit each; phase mode: exactly one literal, whose phase is flipped);
-        extra: further literals given output qubits (verification of the loop bound)."""
+        extra: further literals given output qubits (verification of the loop bound).
+        reuse: fewer qubits, the same Toffolis (_reuse_plan): an XOR node is computed into the qubit of an
+        operand read for the last time, and an AND node used only by one XOR is computed straight into
+        that XOR's qubit."""
         self.mode = mode
         self.inputs = {k: list(v) for k, v in inputs.items()}
         self.outputs = list(outputs)
@@ -73,7 +76,11 @@ class Circuit:
         self.anc0 = nq
         compute = []
         self.n_and = self.n_xor = 0
-        for n in sorted(need):                        # node ids are a topological order
+        self.reuse = reuse
+        self.n_in_place = self.n_and_folded = 0
+        if reuse:
+            nq = self._reuse_plan(g, need, uses, pinned, folded, nq, compute)
+        for n in ([] if reuse else sorted(need)):     # node ids are a topological order
             k = g.kind[n]
             if n in folded:
                 continue
@@ -120,6 +127,64 @@ class Circuit:
         self.compute = compute
         self.gates = compute + middle + compute[::-1]
 
+    def _reuse_plan(self, g, need, uses, pinned, folded, nq, compute):
+        """The compute gates with qubit reuse; returns the qubit count. Every gate is still undone in reverse, so
+        what is overwritten in place is restored: inputs included, and the phase or copy in the middle sees each
+        output's node on its own qubit (outputs are never overwritten)."""
+        # an AND node used once, by an XOR node: its Toffoli targets the XOR's qubit (no qubit of its own)
+        fand = {n for n in need if g.kind[n] == "and" and n not in pinned and len(uses.get(n, ())) == 1
+                and g.kind[uses[n][0]] == "xor"}
+        order = [n for n in sorted(need) if g.kind[n] in ("and", "xor") and n not in folded and n not in fand]
+        plan = {}                                     # node -> (plain leaves, folded ANDs, flip) for XOR nodes
+        reads = {}                                    # node -> the nodes whose qubits it reads
+        for n in order:
+            if g.kind[n] == "and":
+                reads[n] = {g.a[n] >> 1, g.b[n] >> 1}
+                continue
+            leaves, ands, flip, stack = {}, {}, 0, [g.a[n], g.b[n]]
+            while stack:                              # the parity of the folded XOR tree below n
+                l = stack.pop()
+                flip ^= l & 1
+                c = l >> 1
+                if c in folded:
+                    stack += [g.a[c], g.b[c]]
+                elif c in fand:
+                    ands[c] = ands.get(c, 0) ^ 1
+                elif c:
+                    leaves[c] = leaves.get(c, 0) ^ 1
+            leaves = [c for c, odd in leaves.items() if odd]
+            ands = [c for c, odd in ands.items() if odd]
+            plan[n] = (leaves, ands, flip)
+            reads[n] = set(leaves) | {g.a[c] >> 1 for c in ands} | {g.b[c] >> 1 for c in ands}
+        last = {}
+        for i, n in enumerate(order):
+            for c in reads[n]:
+                last[c] = i
+        for i, n in enumerate(order):
+            if g.kind[n] == "and":
+                self.n_and += 1
+                t = self.q[n] = nq
+                nq += 1
+                compute += self._ccx(g.a[n], g.b[n], t)
+                continue
+            self.n_xor += 1
+            leaves, ands, flip = plan[n]
+            controls = {g.a[c] >> 1 for c in ands} | {g.b[c] >> 1 for c in ands}
+            host = next((c for c in leaves if last[c] == i and c not in pinned and c not in controls), None)
+            if host is not None:                      # overwrite an operand read for the last time
+                t = self.q[n] = self.q[host]
+                self.n_in_place += 1
+            else:
+                t = self.q[n] = nq
+                nq += 1
+            compute += [("cx", self.q[c], t) for c in leaves if c != host]
+            for c in ands:
+                self.n_and += 1
+                self.n_and_folded += 1
+                compute += self._ccx(g.a[c], g.b[c], t)
+            compute += [("x", t)] * flip
+        return nq
+
     def _ccx(self, a, b, t):
         qa, qb = self.q[a >> 1], self.q[b >> 1]
         pre = [("x", qa)] * (a & 1) + [("x", qb)] * (b & 1)
@@ -155,13 +220,14 @@ class Circuit:
         c = self.counts()
         tof = c.get("ccx", 0)
         return dict(qubits=self.nqubits, inputs=self.n_in, outputs=self.n_out, ancillas=self.n_anc,
-                    and_nodes=self.n_and, xor_nodes=self.n_xor, xor_folded=self.n_folded, gates=sum(c.values()), toffoli=tof,
+                    and_nodes=self.n_and, xor_nodes=self.n_xor, xor_folded=self.n_folded, qubit_reuse=self.reuse,
+                    xor_in_place=self.n_in_place, and_folded=self.n_and_folded, gates=sum(c.values()), toffoli=tof,
                     cnot=c.get("cx", 0), x=c.get("x", 0), z=c.get("z", 0), t_count=7 * tof, depth=self.depth())
 
     # ------------------------------------------------------------------ bit-parallel simulation
-    def simulate(self, lanes, values):
-        """Run the circuit on `lanes` classical inputs at once. values: {variable: [int per lane]}.
-        Each qubit is a Python int whose bit j is its value in lane j. Returns the qubit list."""
+    def simulate(self, lanes, values, gates=None):
+        """Run the circuit (or the given gates of it) on `lanes` classical inputs at once. values: {variable:
+        [int per lane]}. Each qubit is a Python int whose bit j is its value in lane j. Returns the qubit list."""
         q = [0] * self.nqubits
         for name, first, size in self.regs:
             if name in values:
@@ -171,7 +237,7 @@ class Circuit:
                         m |= ((v >> b) & 1) << j
                     q[first + b] = m
         ones = (1 << lanes) - 1
-        for gt in self.gates:
+        for gt in self.gates if gates is None else gates:
             op = gt[0]
             if op == "x":
                 q[gt[1]] ^= ones

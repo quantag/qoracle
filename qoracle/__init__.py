@@ -65,8 +65,11 @@ def build(source, function, args, out_bits=32, mode="compute", loop_bound="auto"
           verify_limit=4096, keep_constant_outputs=False, check=True, arch="aarch64", reuse=False):
     """Compile `function` from a C file or an AArch64 or x86-64 object file into an oracle circuit, and verify it.
     arch: the target when compiling C (aarch64 or x86_64); an object file says its own.
-    loop_bound: the most jumps back (loop repetitions, all loops together) on any path; "auto" measures it
-    by running the machine code on the test inputs (exact when the inputs are tested exhaustively).
+    loop_bound: the most jumps back (loop repetitions, all loops together) on any path. "auto" first derives
+    it: the loops are unrolled until every path has returned, which ends when every loop's exit is decided by
+    constants (a counted loop, a bound read from constant memory), and then holds for every input, at any width.
+    Where an exit depends on the input, "auto" measures it by running the machine code on the test inputs
+    (exact when they are tested exhaustively), as "measure" always does.
     reuse: fewer qubits for the same Toffolis (Circuit's reuse)."""
     t0 = time.time()
     args = [a if isinstance(a, Arg) else Arg.parse(a) for a in args]
@@ -91,9 +94,32 @@ def build(source, function, args, out_bits=32, mode="compute", loop_bound="auto"
         if source.endswith(".c") and "obj" in locals() and os.path.exists(obj):
             os.unlink(obj)
     bound_note = None
+
+    def symbolic(bound):
+        g = XAG()
+        words, inputs = [], {}
+        for a in args:
+            if a.name:
+                w = g.inputs(a.name, a.bits, 64, a.signed)
+                inputs[a.name] = w[:a.bits]
+            else:
+                w = g.const(a.value & MASK64, 64)
+            words.append(w)
+        return (g, inputs) + tuple(symexec.run(fn, g, words, bound))
+
+    result = None
     if not fn.has_loops:
         loop_bound = 0
-    elif loop_bound == "auto":
+    elif loop_bound == "auto":                          # derive it, if the loops' exits do not depend on the input
+        try:
+            result = symbolic(None)
+            loop_bound = result[5].rounds
+            bound_note = "derived: every loop's exit is decided by constants, so this is the bound for every input"
+        except symexec.NoStaticBound:
+            loop_bound = "measure"
+        except Unsupported as e:
+            raise OracleError(str(e))
+    if fn.has_loops and loop_bound == "measure":
         spec = [(a.name, a.bits, a.signed) for a in args if a.name]
         vectors, exhaustive = verify.test_inputs(spec, verify_limit)
         cpu = verify.CPU(image)
@@ -105,18 +131,8 @@ def build(source, function, args, out_bits=32, mode="compute", loop_bound="auto"
         bound_note = (f"measured on {'all' if exhaustive else 'a sample of'} {len(vectors)} inputs"
                       + ("" if exhaustive else "; inputs outside the sample may need more: set loop_bound explicitly"))
     loop_bound = int(loop_bound)
-
-    g = XAG()
-    words, inputs = [], {}
-    for a in args:
-        if a.name:
-            w = g.inputs(a.name, a.bits, 64, a.signed)
-            inputs[a.name] = w[:a.bits]
-        else:
-            w = g.const(a.value & MASK64, 64)
-        words.append(w)
     try:
-        x0, unfinished, copies, ex = symexec.run(fn, g, words, loop_bound)
+        g, inputs, x0, unfinished, copies, ex = result or symbolic(loop_bound)
     except Unsupported as e:
         raise OracleError(str(e))
     outs = x0[:out_bits]

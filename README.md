@@ -65,8 +65,11 @@ C source ─clang─> AArch64 machine code ─> symbolic execution ─> XOR-AND 
 3. **Execute symbolically**: every instruction's exact architectural meaning (add with flags,
    multiply, divide, shifts, bit fields, conditional select, ...) applied to symbolic bits. A circuit
    has no jumps, so all paths run at once: each block carries an activity predicate, branches split
-   it, paths are merged where they meet, and loops are unrolled. The loop bound is measured by running
-   the code on the test inputs. A load from a constant table with a superposed index becomes a
+   it, paths are merged where they meet, and loops are unrolled. The loop bound is **derived** where it
+   can be: the loops are unrolled until every path has returned, which ends when every loop's exit is
+   decided by constants (a counted loop, a bound in constant memory, a value the logic network folds to a
+   constant, such as an input divided by 10 a few times), and then holds for every input, at any width.
+   Only where an exit stays symbolic is the bound measured by running the code on the test inputs. A load from a constant table with a superposed index becomes a
    **quantum ROM**: a decoder line for every entry the index can reach (lines share their prefixes),
    and each result bit is the XOR of the lines whose entry has that bit set, so table data costs only
    CNOTs. An index that can leave the table's data is reported as an error.

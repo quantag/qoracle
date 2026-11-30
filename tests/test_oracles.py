@@ -296,6 +296,46 @@ def reuse(d, arch="aarch64"):
     return n, before, after
 
 
+BOUNDS = r"""
+static const int W[6] = {3, 5, 7, 11, 13, 17};
+int counted(int x) { int s = 0; for (int i = 0; i < 6; i++) if (x >> i & 1) s += W[i]; return s == 20; }
+int nested(int x) { int s = 0; for (int i = 0; i < 4; i++) for (int j = 0; j <= i; j++) s += (x >> (i + j)) & 1; return s; }
+int horner(int x) { int s = 0; for (int i = 0; i < 24; i++) s = s * 3 + ((x >> i) & 1); return s & 0xff; }
+int collatz(int x) { int c = 0; x |= 1; while (x != 1 && c < 12) { x = (x & 1) ? 3 * x + 1 : x >> 1; c++; } return c; }
+int digits(int x) { int c = 0; do { x /= 10; c++; } while (x); return c; }
+int climb(int x) { int c = 0; while (x < 1000) { x += (x & 3) + 5; c++; } return c; }
+"""
+
+
+def bounds(d, arch="aarch64"):
+    """Loop bounds derived (every exit decided by constants) or measured (an exit depends on x): a derived bound
+    is at least the measured one (the same, and the same circuit, for counted loops; collatz's loop exits on x
+    or on a counter, and the counter decides; digits divides x until the logic network folds it to 0); a loop
+    whose exit stays symbolic (climb: x < 1000 after any number of steps, as far as the network can tell)
+    falls back to measuring; a
+    counted loop over 24 input bits builds with a derived bound (no measurement could cover 2^24 inputs). Every
+    oracle is verified on every input."""
+    src = os.path.join(d, "bounds.c")
+    open(src, "w").write(BOUNDS)
+    out = []
+    for name, args, want in (("counted", ["x:6"], "derived"), ("nested", ["x:7"], "derived"),
+                             ("horner", ["x:12"], "derived"), ("collatz", ["x:6"], "derived"),
+                             ("digits", ["x:10"], "derived"), ("climb", ["x:10"], "measured")):
+        a = build(src, name, args, arch=arch)
+        m = build(src, name, args, arch=arch, loop_bound="measure")
+        assert a.report["loop_bound_source"].startswith(want), (name, a.report["loop_bound_source"])
+        # a derived bound holds for every input; it can exceed what any input needs (collatz's counter cap)
+        assert a.report["loop_bound"] >= m.report["loop_bound"], (name, a.report["loop_bound"], m.report["loop_bound"])
+        if a.report["loop_bound"] == m.report["loop_bound"]:
+            assert a.report["qubits"] == m.report["qubits"] and a.report["toffoli"] == m.report["toffoli"], name
+        assert a.report["verification"]["exhaustive"], name
+        out.append(f"{name} {a.report['loop_bound']} ({want})")
+    w = build(src, "horner", ["x:24"], arch=arch)
+    assert w.report["loop_bound_source"].startswith("derived") and not w.report["verification"]["exhaustive"]
+    out.append(f"horner over 24 bits: {w.report['loop_bound']} derived, {w.report['qubits']} qubits")
+    return out
+
+
 def grover():
     o = build(os.path.join(ROOT, "examples", "is_root.c"), "is_root", ["x:4"], mode="phase")
     probs = sim.grover(o.circuit, "x", iterations=1)
@@ -331,6 +371,9 @@ def main():
             print(f"6{'x' if arch == 'x86_64' else ''}) qubit reuse ({arch}): {n} compute and phase oracles verified "
                   f"(the reused circuit itself), the same Toffolis, {before} qubits -> {after} "
                   f"({100 * (1 - after / before):.0f}% fewer)")
+    with tempfile.TemporaryDirectory() as d:
+        for arch in ("aarch64", "x86_64"):
+            print(f"7{'x' if arch == 'x86_64' else ''}) loop bounds ({arch}): " + "; ".join(bounds(d, arch)))
     rep, p = grover()
     print(f"5) Grover with the is_root phase oracle ({rep['qubits']} qubits, {rep['toffoli']} Toffoli): "
           f"P(x in {{3, 5, 11, 13}}) = {p:.6f} after 1 iteration")

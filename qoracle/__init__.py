@@ -12,7 +12,7 @@ reversible circuits (quantum oracles).
 import os, time
 from dataclasses import dataclass, field
 
-from .xag import XAG, FALSE
+from .xag import XAG, FALSE, TRUE
 from .circuit import Circuit
 from . import frontend, symexec, verify
 from .a64 import Unsupported
@@ -62,11 +62,12 @@ class Oracle:
 
 
 def build(source, function, args, out_bits=32, mode="compute", loop_bound="auto", opt="1", cc="clang",
-          verify_limit=4096, keep_constant_outputs=False, check=True, arch="aarch64"):
+          verify_limit=4096, keep_constant_outputs=False, check=True, arch="aarch64", reuse=False):
     """Compile `function` from a C file or an AArch64 or x86-64 object file into an oracle circuit, and verify it.
     arch: the target when compiling C (aarch64 or x86_64); an object file says its own.
     loop_bound: the most jumps back (loop repetitions, all loops together) on any path; "auto" measures it
-    by running the machine code on the test inputs (exact when the inputs are tested exhaustively)."""
+    by running the machine code on the test inputs (exact when the inputs are tested exhaustively).
+    reuse: fewer qubits for the same Toffolis (Circuit's reuse)."""
     t0 = time.time()
     args = [a if isinstance(a, Arg) else Arg.parse(a) for a in args]
     if len(args) > 8 or (arch == "x86_64" and len(args) > 6):
@@ -128,7 +129,7 @@ def build(source, function, args, out_bits=32, mode="compute", loop_bound="auto"
         raise OracleError(f"a phase oracle needs a 1-bit result; {function} returns {len(outs)} varying bits "
                           "(write the function to return 0 or 1)")
     t1 = time.time()
-    circ = Circuit(g, inputs, outs, mode)
+    circ = Circuit(g, inputs, outs, mode, reuse=reuse)
     rep = circ.report()
     rep.update(arch="x86-64" if getattr(image, "arch", "aarch64") == "x86_64" else "AArch64", function=function, instructions=len(fn.insns), blocks=len(fn.blocks), loops=len(fn.back),
                loop_bound=loop_bound, loop_bound_source=bound_note or ("given" if fn.has_loops else None), block_copies=copies, tables=[n for _, _, n in image.data], rom_bits=ex.rom_bits, xag_nodes=len(g.kind), output_bits=len(outs), constant_top_bits_dropped=dropped,
@@ -185,6 +186,31 @@ def check_oracle(o, g, inputs, outs, unfinished, oob, image, limit):
             raise OracleError(f"input {vec}: {e}")
         if got[j] != want:
             raise OracleError(f"MISMATCH for input {vec}: circuit {got[j]}, CPU {want}")
+    if o.circuit.reuse:
+        check_reuse(o.circuit, spec, vectors, got, lanes)
     against = "x86-64" if getattr(image, "arch", "aarch64") == "x86_64" else "AArch64"
     return dict(inputs_tested=lanes, exhaustive=exhaustive, against=f"{against} CPU emulator (Unicorn)",
                 work_qubits_clean=True, inputs_unchanged=True)
+
+
+def check_reuse(c, spec, vectors, got, lanes):
+    """A circuit with qubit reuse overwrites qubits in place, so the plain construction checked above is not the
+    circuit returned: check that one too. After its compute gates every output's qubit holds the CPU-verified
+    value (got), and after all its gates every work qubit is 0 and every input unchanged. With only X, CNOT,
+    Toffoli and Z gates, that fixes the phase oracle too: the Z in the middle flips exactly the inputs whose
+    output is 1."""
+    values = {name: [v[name] for v in vectors] for name, _, _ in spec}
+    q = c.simulate(lanes, values, c.compute)
+    for i, l in enumerate(c.outputs):
+        if l in (FALSE, TRUE):
+            continue
+        bit = Circuit.lane_values(q, c.q[l >> 1], 1, lanes)
+        want = [(g >> i) & 1 for g in got]
+        if [b ^ (l & 1) for b in bit] != want:
+            raise OracleError("internal error: with qubit reuse, an output's qubit does not hold its value")
+    q = c.simulate(lanes, values)
+    if any(q[b] for b in range(c.anc0, c.nqubits)):
+        raise OracleError("internal error: with qubit reuse, work qubits are not returned to 0")
+    for name, first, size in c.regs:
+        if name in values and Circuit.lane_values(q, first, size, lanes) != values[name]:
+            raise OracleError(f"internal error: with qubit reuse, input {name} was changed")

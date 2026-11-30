@@ -34,6 +34,7 @@ packages in `pyproject.toml` (capstone, unicorn, lief; qiskit only for `to_qiski
 pip install -e .
 qoracle examples/is_root.c is_root x:4 --mode phase -o is_root.qasm      # Grover oracle
 qoracle examples/modexp.c modexp 7 x:8 15 --out-bits 4 -o modexp.qasm    # Shor: |x>|0> -> |x>|7^x mod 15>
+qoracle examples/is_root.c is_root x:4 --mode phase --reuse               # fewer qubits, the same Toffolis
 python3 -m qoracle ...                                                    # without installing
 ```
 
@@ -44,6 +45,7 @@ number is a constant. The result is the return value.
 from qoracle import build, sim
 o = build("examples/is_root.c", "is_root", ["x:4"], mode="phase")
 o.report                          # qubits, gates, Toffoli and T count, depth, verification
+build(..., reuse=True)            # qubit reuse: fewer qubits, the same Toffolis (below)
 o.circuit.qasm3()                 # OpenQASM 3 text (loads in Qiskit with qiskit.qasm3.loads)
 o.circuit.to_qiskit()             # a Qiskit QuantumCircuit
 sim.grover(o.circuit, "x")        # Grover's search with this oracle: {x: probability}
@@ -130,12 +132,27 @@ point and SIMD (AArch64's 128-bit `q` registers only as plain loads and stores),
 tables (`jmp [table + rax*8]`). Global variables are read with their initial
 values.
 
+## Qubit reuse
+
+`reuse=True` (`--reuse`) keeps the Toffoli count and saves qubits two ways:
+- **An XOR in place.** An XOR node is computed into the qubit of an operand that nothing reads afterwards. An
+  input qubit can be used too: the uncomputation restores it.
+- **An AND folded into its XOR.** An AND node used only by one XOR node sends its Toffoli straight into that XOR's
+  qubit, so the AND needs no qubit of its own.
+
+The circuit returned is checked itself, not only the plain construction: after its compute gates every output's
+qubit holds the CPU-verified value, and after all its gates every work qubit is 0 and every input is unchanged.
+
+Over the test suite's 172 compute and phase oracles that is 57% fewer qubits from AArch64 code and 71% fewer from
+x86-64. In cpu-qpu's oracle study (bounded subset sum) it is 36–41% fewer, with depth lower as well.
+
 ## Roadmap
 
 1. Writable arrays (quantum RAM in the circuit: stores with a superposed index), on the stack and in data.
 2. Smaller circuits: cheaper table lookups (unary iteration, measurement-based uncomputation of the
-   decoder: about one Toffoli per entry, few work qubits), qubit reuse (pebbling), measurement-based uncomputation (no
-   Toffoli gates to undo ANDs), better adders and multipliers.
+   decoder: about one Toffoli per entry, few work qubits), more qubit reuse (pebbling: uncomputing values early, at
+   the cost of Toffolis), measurement-based uncomputation (no Toffoli gates to undo ANDs), better adders and
+   multipliers.
 3. A case study: a round of SHA-256 or AES from its reference C code, against published hand-made circuits.
 4. x86-64 and RISC-V input, using the decoders of cpu-qpu; QIR and CUDA-Q export.
 

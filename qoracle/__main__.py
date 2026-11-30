@@ -31,12 +31,15 @@ def main(argv=None):
     ap.add_argument("--cc", default="clang", help="C compiler (clang with the AArch64 target; default clang)")
     ap.add_argument("-o", "--output", help="write the circuit as OpenQASM 3 to this file")
     ap.add_argument("--verify", type=int, default=4096, help="test inputs when not all can be tested (default 4096)")
+    ap.add_argument("--reuse", action="store_true",
+                    help="fewer qubits for the same Toffolis: XORs in place, ANDs folded into the XOR that uses them")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
     ap.add_argument("--asm", action="store_true", help="also print the machine code")
     ap.add_argument("--version", action="version", version=f"qoracle {__version__}")
     a = ap.parse_args(argv)
     try:
         o = build(a.source, a.function, a.args, out_bits=a.out_bits, mode=a.mode, loop_bound=a.loop_bound, arch=a.arch,
+                  reuse=a.reuse,
                   opt=a.opt, cc=a.cc, verify_limit=a.verify)
     except OracleError as e:
         print(f"qoracle: {e}", file=sys.stderr)

@@ -17,7 +17,7 @@ from .circuit import Circuit
 from . import frontend, symexec, verify
 from .a64 import Unsupported
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 MASK64 = (1 << 64) - 1
 
 

@@ -157,7 +157,7 @@ x86-64. In cpu-qpu's oracle study (bounded subset sum) it is 36–41% fewer, wit
    the cost of Toffolis), measurement-based uncomputation (no Toffoli gates to undo ANDs), better adders and
    multipliers.
 3. A case study: a round of SHA-256 or AES from its reference C code, against published hand-made circuits.
-4. x86-64 and RISC-V input, using the decoders of cpu-qpu; QIR and CUDA-Q export.
+4. RISC-V input, using the decoder of cpu-qpu; QIR and CUDA-Q export.
 
 ## Tests
 
